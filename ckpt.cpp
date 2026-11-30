@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <zlib.h>
 #include "ckpt.h"
 #include "ecovlp.h"
@@ -63,6 +64,92 @@ static uint64_t fnv1a(uint64_t h, const void *p, uint64_t n)
 	return h;
 }
 
+/* parallel input-content fingerprint. Files are scanned in fixed-size chunks
+ * by a small pool of worker threads (pread is thread-safe on a shared fd);
+ * per-chunk hashes are folded into the running chain in file order, so the
+ * result is deterministic regardless of thread count or scheduling. */
+#define CKPT_HCHUNK (64u<<20)   /* 64MB per chunk */
+#define CKPT_HTHREADS 8
+
+typedef struct {
+	int fd;
+	off_t off;
+	uint64_t len;
+	uint64_t h;
+} hchunk_t;
+
+typedef struct {
+	hchunk_t *a;
+	uint64_t n;
+	volatile uint64_t next;
+	pthread_mutex_t lock;
+} hwork_t;
+
+static void *hchunk_worker(void *arg)
+{
+	hwork_t *w = (hwork_t*)arg;
+	uint8_t *buf = (uint8_t*)malloc(1<<20);
+	if (!buf) return 0;
+	for (;;) {
+		pthread_mutex_lock(&w->lock);
+		uint64_t idx = w->next < w->n ? w->next++ : w->n;
+		pthread_mutex_unlock(&w->lock);
+		if (idx >= w->n) break;
+		hchunk_t *c = &w->a[idx];
+		uint64_t left = c->len, done = 0;
+		off_t at = c->off;
+		uint64_t ch = 14695981039346656037ULL;
+		while (left) {
+			size_t want = left > (1<<20) ? (1<<20) : (size_t)left;
+			ssize_t got = pread(c->fd, buf, want, at);
+			if (got <= 0) break;   /* read error/early EOF: hash what we have */
+			ch = fnv1a(ch, buf, (uint64_t)got);
+			at += got; left -= (uint64_t)got; done += (uint64_t)got;
+		}
+		c->h = fnv1a(ch, &done, sizeof(done));   /* length-tagged: no truncation ambiguity */
+	}
+	free(buf);
+	return 0;
+}
+
+static uint64_t hash_file_content(uint64_t h, const char *path, uint64_t size_hint)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) return h;
+	struct stat st;
+	uint64_t sz = size_hint;
+	if (fstat(fd, &st) == 0) sz = (uint64_t)st.st_size;
+	if (sz == 0) { close(fd); return h; }
+
+	uint64_t nc = (sz + CKPT_HCHUNK - 1) / CKPT_HCHUNK;
+	hchunk_t *a = (hchunk_t*)calloc(nc, sizeof(hchunk_t));
+	if (!a) { close(fd); return h; }
+	uint64_t i;
+	for (i = 0; i < nc; ++i) {
+		a[i].fd = fd;
+		a[i].off = (off_t)(i * (uint64_t)CKPT_HCHUNK);
+		a[i].len = sz - i * (uint64_t)CKPT_HCHUNK;
+		if (a[i].len > CKPT_HCHUNK) a[i].len = CKPT_HCHUNK;
+	}
+	hwork_t w;
+	w.a = a; w.n = nc; w.next = 0;
+	pthread_mutex_init(&w.lock, 0);
+	int nt = asm_opt.thread_num > 0 ? asm_opt.thread_num : 1;
+	if (nt > CKPT_HTHREADS) nt = CKPT_HTHREADS;
+	if ((uint64_t)nt > nc) nt = (int)nc;
+	pthread_t tids[CKPT_HTHREADS];
+	int spawned = 0;
+	for (i = 0; i < (uint64_t)nt; ++i)
+		if (pthread_create(&tids[i], 0, hchunk_worker, &w) == 0) spawned++; else break;
+	if (spawned == 0) hchunk_worker(&w);   /* fallback: serial */
+	for (i = 0; i < (uint64_t)spawned; ++i) pthread_join(tids[i], 0);
+	pthread_mutex_destroy(&w.lock);
+	for (i = 0; i < nc; ++i) h = fnv1a(h, &a[i].h, sizeof(a[i].h));
+	free(a);
+	close(fd);
+	return h;
+}
+
 uint64_t ha_ckpt_params_hash(void)
 {
 	/* memoized: params and inputs are fixed for the process lifetime, and the
@@ -73,8 +160,6 @@ uint64_t ha_ckpt_params_hash(void)
 	const hifiasm_opt_t *o = &asm_opt;
 	int i;
 	struct stat st;
-	char buf[1<<20];
-	FILE *fp;
 
 	if (memo_ok) return memo;
 
@@ -119,17 +204,12 @@ uint64_t ha_ckpt_params_hash(void)
 	for (i = 0; i < o->num_reads; ++i) {
 		if (!o->read_file_names[i]) continue;
 		h = fnv1a(h, o->read_file_names[i], strlen(o->read_file_names[i]));
-		if (stat(o->read_file_names[i], &st) == 0) {
+		int st_ok = stat(o->read_file_names[i], &st) == 0;
+		if (st_ok) {
 			h = fnv1a(h, &st.st_size, sizeof(st.st_size));
 			h = fnv1a(h, &st.st_mtime, sizeof(st.st_mtime));
 		}
-		fp = fopen(o->read_file_names[i], "r");
-		if (fp) {
-			size_t got;
-			while ((got = fread(buf, 1, sizeof(buf), fp)) > 0)
-				h = fnv1a(h, buf, got);
-			fclose(fp);
-		}
+		h = hash_file_content(h, o->read_file_names[i], st_ok ? (uint64_t)st.st_size : 0);
 	}
 	memo = h; memo_ok = 1;
 	return h;
