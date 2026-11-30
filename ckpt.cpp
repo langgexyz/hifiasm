@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <pthread.h>
 #include <zlib.h>
 #include "ckpt.h"
@@ -221,6 +222,45 @@ static int ha_ckpt_on(void)
 		!(asm_opt.flag & HA_F_VERBOSE_GFA) && !asm_opt.sec_in && !asm_opt.dbg_ovec_cal;
 }
 
+static char *ckpt_name(const char *prefix, const char *fmt, int64_t round);
+
+/* same-prefix concurrency guard: an flock held for the whole process
+   lifetime. kernel releases it on ANY termination (incl. kill -9), so no
+   stale-lock cleanup is ever needed. two hifiasm processes sharing one -o
+   prefix would interleave WAL records and overwrite each other's snapshots;
+   the record-level design tolerates it, but the intent is one prefix = one
+   live process, so refuse to start instead. */
+int ha_ckpt_lock_acquire(void)
+{
+	static int lock_fd = -1;
+	char *path;
+	int fd;
+	if (!ha_ckpt_on()) return 1;
+	if (lock_fd >= 0) return 1;
+	path = ckpt_name(asm_opt.output_file_name, "%s.ckpt.lock", -1);
+	fd = open(path, O_RDWR|O_CREAT, 0666);
+	if (fd < 0) { free(path); return 1; }   /* unwritable dir fails later with a clearer error */
+	if (flock(fd, LOCK_EX|LOCK_NB) != 0) {
+		if (errno == EWOULDBLOCK || errno == EACCES) {
+			fprintf(stderr, "[M::%s] ERROR: prefix '%s' is locked by another live hifiasm process (%s).\n"
+				"   two concurrent runs sharing one -o prefix corrupt each other; use a distinct -o,\n"
+				"   or wait for the other run to finish (the lock self-releases when it exits).\n",
+				__func__, asm_opt.output_file_name, path);
+			close(fd); free(path);
+			return 0;
+		}
+		/* filesystem without lock support (some NFS): warn and proceed */
+		fprintf(stderr, "[M::%s] WARNING: flock unavailable on %s (%s); same-prefix concurrency is NOT guarded\n",
+			__func__, path, strerror(errno));
+	} else {
+		char b[64]; int n = snprintf(b, sizeof(b), "%d\n", (int)getpid());
+		if (ftruncate(fd, 0) == 0 && n > 0) { ssize_t w = write(fd, b, n); (void)w; }
+	}
+	lock_fd = fd;
+	free(path);
+	return 1;
+}
+
 /****************************** small helpers ******************************/
 
 static char *ckpt_name(const char *prefix, const char *fmt, int64_t round)
@@ -280,6 +320,12 @@ static int rd_hdr(FILE *fp, uint8_t want_stage, int64_t *round, uint64_t *n_read
 
 /****************************** snapshot (L1) ******************************/
 
+/* paf hit buffers are dead state at round boundaries: the next round (or
+   the final overlap, which clear+repushes every read) recomputes them.
+   Only is_fully_corrected/is_abnormal are live cross-phase state — set by
+   the last EC round, never overwritten by the final overlap pass, and
+   consumed by graph-time filtering — so a snapshot carries just the flags
+   (~2B/read) instead of the full hit buffers (~32GB for 5.8M reads). */
 static void wr_paf_arr(FILE *fp, ma_hit_t_alloc *paf, uint64_t n, uint32_t *crc)
 {
 	uint64_t i;
@@ -307,6 +353,25 @@ static int rd_paf_arr(FILE *fp, ma_hit_t_alloc *paf, uint64_t n, uint32_t *crc, 
 			if (!paf[i].buffer) return 0;
 			CKPT_RD(fp, paf[i].buffer, sizeof(ma_hit_t)*paf[i].length, crc);
 		}
+	}
+	return 1;
+}
+
+static void wr_paf_flags(FILE *fp, ma_hit_t_alloc *paf, uint64_t n, uint32_t *crc)
+{
+	uint64_t i;
+	for (i = 0; i < n; ++i) {
+		CKPT_W(fp, &paf[i].is_fully_corrected, sizeof(uint8_t), crc);
+		CKPT_W(fp, &paf[i].is_abnormal, sizeof(uint8_t), crc);
+	}
+}
+
+static int rd_paf_flags(FILE *fp, ma_hit_t_alloc *paf, uint64_t n, uint32_t *crc)
+{
+	uint64_t i;
+	for (i = 0; i < n; ++i) {
+		CKPT_RD(fp, &paf[i].is_fully_corrected, sizeof(uint8_t), crc);
+		CKPT_RD(fp, &paf[i].is_abnormal, sizeof(uint8_t), crc);
 	}
 	return 1;
 }
@@ -381,8 +446,15 @@ static int ckpt_write_one(const char *path, int64_t round, void *flt_tab,
 	write_All_reads_fp(&R_INF, fp, &crc);
 	if (sz_reads) *sz_reads = sec_mrk(fp, &prev);
 
-	wr_paf_arr(fp, R_INF.paf, R_INF.total_reads, &crc);
-	wr_paf_arr(fp, R_INF.reverse_paf, R_INF.total_reads, &crc);
+	{ uint8_t hit_mode = (round == (int64_t)asm_opt.number_of_round - 1) ? 1 : 0;
+	  CKPT_W(fp, &hit_mode, 1, &crc);
+	  if (hit_mode) {
+		wr_paf_arr(fp, R_INF.paf, R_INF.total_reads, &crc);
+		wr_paf_arr(fp, R_INF.reverse_paf, R_INF.total_reads, &crc);
+	  } else {
+		wr_paf_flags(fp, R_INF.paf, R_INF.total_reads, &crc);
+		wr_paf_flags(fp, R_INF.reverse_paf, R_INF.total_reads, &crc);
+	  } }
 	if (sz_paf) *sz_paf = sec_mrk(fp, &prev);
 
 	u8 = (scc.a != NULL); CKPT_W(fp, &u8, 1, &crc);
@@ -542,8 +614,15 @@ static int ckpt_read_one(const char *path, int64_t exp_round, void **flt_tab, Al
 	tmp->paf = (ma_hit_t_alloc*)calloc(n_reads, sizeof(ma_hit_t_alloc));
 	tmp->reverse_paf = (ma_hit_t_alloc*)calloc(n_reads, sizeof(ma_hit_t_alloc));
 	if (!tmp->paf || !tmp->reverse_paf) goto fail;
-	if (!rd_paf_arr(fp, tmp->paf, n_reads, &crc, fsz)) { fprintf(stderr, "[ckpt-dbg] %s paf fail\n", path); goto fail; }
-	if (!rd_paf_arr(fp, tmp->reverse_paf, n_reads, &crc, fsz)) { fprintf(stderr, "[ckpt-dbg] %s rpaf fail\n", path); goto fail; }
+	{ uint8_t hit_mode;
+	  CKPT_RD_GF(&hit_mode, 1);
+	  if (hit_mode) {
+		if (!rd_paf_arr(fp, tmp->paf, n_reads, &crc, fsz)) { fprintf(stderr, "[ckpt-dbg] %s paf fail\n", path); goto fail; }
+		if (!rd_paf_arr(fp, tmp->reverse_paf, n_reads, &crc, fsz)) { fprintf(stderr, "[ckpt-dbg] %s rpaf fail\n", path); goto fail; }
+	  } else {
+		if (!rd_paf_flags(fp, tmp->paf, n_reads, &crc)) { fprintf(stderr, "[ckpt-dbg] %s paf fail\n", path); goto fail; }
+		if (!rd_paf_flags(fp, tmp->reverse_paf, n_reads, &crc)) { fprintf(stderr, "[ckpt-dbg] %s rpaf fail\n", path); goto fail; }
+	  } }
 
 	CKPT_RD_GF(&u8, 1);
 	if (u8) {

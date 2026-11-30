@@ -27,7 +27,7 @@
 #define HA_CKPT_HDR_MAGIC   "HICKPT01"
 #define HA_CKPT_FIN_MAGIC   0x314E494650544b43ULL
 /* v4: stream record CRC covers stage|rid|plen|payload (v3 covered payload only) */
-#define HA_CKPT_FMT_VER     4u
+#define HA_CKPT_FMT_VER     5u
 #define HA_CKPT_REC_MAGIC   0x5243u
 
 #define HA_CKPT_STAGE_EC    0u
@@ -67,6 +67,11 @@ void ha_ckpt_stream_close(ha_ckpt_stream_t *s);
 
 /* delete all ckpt artifacts once the definitive *.bin files exist */
 void ha_ckpt_purge(void);
+
+/* same-prefix concurrency guard: acquire the process-lifetime flock for
+   this output prefix. returns 0 (with a stderr message) when another live
+   process holds it. no-op when checkpointing is disabled. */
+int ha_ckpt_lock_acquire(void);
 
 /* flt-tab (de)serialization wrappers implemented in htab.cpp */
 int ckpt_ft_save(void *flt_tab, FILE *fp);
